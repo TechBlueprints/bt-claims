@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bt-claims"
+version = "0.1.0"
+description = "Informal cross-service Bluetooth adapter coordination through heartbeat claim files in /run/bt-claims"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.8"
+
+[tool.setuptools]
+py-modules = ["bt_claims"]
