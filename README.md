@@ -60,6 +60,21 @@ Soft claims are shareable by design, so two services placing at the same
 moment may briefly co-locate. Distinct preference orders make that rare, and
 it is legal when it happens.
 
+## When to hard-claim
+
+Hard claims are about *activity*, not identity. There is no such thing as "a
+scanner service" - every service is a scanner whenever it scans, including a
+ten-second discovery fallback when a device is missing from the BlueZ cache.
+Hold the hard claim for the duration of any active scan, however brief, and
+release it when the scan ends. A continuous scanner degenerates to a
+permanent claim; a cache-miss fallback holds it for seconds. If the claim is
+already held by someone else, scan anyway - the convention never gates - but
+your placement should already have steered you off that card.
+
+The one non-scan use of the hard claim is adapter maintenance (a reset or
+power-cycle in progress): it means the same thing, "this card is unavailable
+to you right now."
+
 ## Participating from a shell script
 
 ```sh
