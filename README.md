@@ -18,7 +18,7 @@ also what makes `hciN`-keyed names safe against USB renumbering - claims are
 statements about the *current* numbering by *live* processes, and both die
 with the boot.
 
-**Two claim levels, visible in the filename:**
+**Three claim kinds, visible in the filename:**
 
 ```
 hci4.scan            hard claim: one well-known name per adapter.
@@ -28,6 +28,12 @@ hci4.scan            hard claim: one well-known name per adapter.
 hci3.use.<owner>     soft claim: one file per claimant.
                      "I am using this card, but I can share if you cannot
                      find another." Never blocks, only ranks.
+
+hci2.link.<k>        link slot: one numbered exclusive claim per established
+                     connection, on adapters with a known LE link capacity.
+                     Created with O_EXCL like a hard claim. All of
+                     k = 0 .. capacity-1 held live means "this card is full;
+                     go elsewhere or back off."
 ```
 
 **File content** is one line: `<pid> <service> <since-epoch>`.
@@ -49,7 +55,8 @@ name meanwhile, so a card never ping-pongs between owners.
 **Placement**, for a service choosing among its allowed adapters:
 
 1. Drop adapters with a live hard claim held by someone else.
-2. Sort the rest by live soft-claim count, then by your own preference order.
+2. Sort the rest by live occupancy (soft claims, plus link slots where
+   implemented), then by your own preference order.
 3. Take the first. Write your claim.
 4. If every allowed adapter is hard-claimed, use your preferred one anyway
    and log it. A scanner's claim must never keep a critical service off the
@@ -74,6 +81,42 @@ your placement should already have steered you off that card.
 The one non-scan use of the hard claim is adapter maintenance (a reset or
 power-cycle in progress): it means the same thing, "this card is unavailable
 to you right now."
+
+## Link slots
+
+Cheap USB dongles have hard LE link limits (a CSR8510 tops out at a handful of
+concurrent connections), and a connect attempted past the limit fails in
+confusing ways. Link slots meter established connections on such adapters: a
+service takes one `hciN.link.<k>` file per connection it holds, chosen by
+trying `k = 0, 1, ...` with O_EXCL up to the adapter's capacity, and releases
+it when the connection ends - including unexpected drops, via the client's
+disconnected callback. Heartbeat, liveness, and anyone-may-reap work exactly
+as for every other claim file.
+
+Capacity is deployment configuration, not recorded on disk - dongle limits
+are not discoverable, so an operator states them and participating services
+should agree. A capacity disagreement degrades gracefully: exclusivity per
+filename always holds, only the metering becomes as loose as the loosest
+config.
+
+Slots are the one place the convention gates: an adapter whose slots are all
+held live is *full*, and the right move is to try another card or fail fast
+so the caller's retry logic backs off (raising an error whose message
+contains "connection slot" gets bleak-retry-connector's dedicated 4-second
+backoff). That is not a break with "coordination is an optimization": a link
+cap is a statement of physics by the operator, not a courtesy between
+services - the connect past it was going to fail anyway. Adapters with no
+configured capacity have no slot files and no gating.
+
+Link slots are a later, purely additive extension. Implementations that
+predate them ignore `link.*` names harmlessly: placement just doesn't count
+them, and slot users reap their own stale files. `bt_claims.py` in this
+repository implements the full 0.2 convention (`claim_slot`, qualified soft
+claims, the `claims()` snapshot, `foreign_use`, heartbeat validity checks),
+and is kept byte-identical with `bleak_connection_manager/claims.py`, the
+same implementation embedded in `bleak-connection-manager`. Note for 0.1
+vendorers upgrading: `Claim.hard` was renamed `Claim.exclusive` (scan claims
+and link slots share the recreate-and-concede behavior).
 
 ## Participating from a shell script
 
@@ -115,20 +158,26 @@ as "no claims anywhere" and the caller proceeds uncoordinated.
 
 Copy `bt_claims.py` into your tree. It imports nothing outside the standard
 library and starts at most one daemon thread (the heartbeat), lazily, on the
-first claim actually held. The module docstring restates the full contract, so
-the copy is self-documenting.
+first claim actually held. The module docstring restates the full contract,
+so the copy is self-documenting.
 
 Known vendored copies: `venus-os_dbus-serialbattery` (`ext/bt_claims.py`,
-behind `BLUETOOTH_ADAPTER_CLAIMS = soft`).
+behind `BLUETOOTH_ADAPTER_CLAIMS = soft`); `bleak-connection-manager`
+(`ext/bt_claims.py`, kept in lockstep with this file, alongside the same
+implementation embedded as `bleak_connection_manager/claims.py`).
 
 ## Non-goals
 
 - **Scan serialization.** BlueZ >= 5.50 merges discovery sessions across
   processes; two processes scanning one adapter do not conflict. The hard
   claim is about radio *time*, not D-Bus legality.
-- **Connection-attempt throttling.** flock-slot schemes such as
-  `bleak_connection_manager`'s `/run/bleak-cm-{adapter}-slot-{N}.lock` remain
-  useful and orthogonal; the two conventions coexist.
+- **Connection-attempt throttling.** Link slots meter *established*
+  connections; serializing in-flight connect *attempts* (so a dongle is not
+  asked to set up several links at once) remains out of scope. Historical
+  note: `bleak_connection_manager` v1's flock scheme
+  (`/run/bleak-cm-{adapter}-slot-{N}.lock`) filled both roles and is frozen
+  on its `v1-main` branch; v2 uses `hciN.link.<k>` claims exclusively, so
+  the two conventions are now unified rather than coexisting.
 - **Enforcement.** Nothing stops a service ignoring the directory. That is
   what "informal" means: the convention rewards participants and never
   punishes bystanders.

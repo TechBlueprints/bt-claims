@@ -1,5 +1,13 @@
 # -*- coding: utf-8 -*-
-"""Tests for the bt-claims convention's reference implementation."""
+"""Tests for the bt-claims convention's reference implementation (0.2).
+
+The first block is the original 0.1 suite; the rest covers the 0.2
+additions - numbered exclusive link slots, qualified soft claims, the
+public claims() snapshot, foreign_use(), release_all(), and heartbeat
+validity checks. Foreign live processes are simulated with pid-1 claim
+files (kill(1, 0) raises PermissionError, which counts as alive); stale
+ones with a dead pid and an aged mtime.
+"""
 
 import os
 import sys
@@ -7,16 +15,28 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from bt_claims import ClaimManager  # noqa: E402
+
 
 def _manager(tmp_path, owner="svc-a"):
-    from bt_claims import ClaimManager
-
     return ClaimManager(owner=owner, claim_dir=str(tmp_path))
 
 
 def _age(path, seconds):
     old = time.time() - seconds
     os.utime(path, (old, old))
+
+
+def _foreign_file(tmp_path, name, pid=1, aged=None):
+    path = os.path.join(str(tmp_path), name)
+    with open(path, "w") as f:
+        f.write(f"{pid} foreign-svc {int(time.time())}\n")
+    if aged:
+        _age(path, aged)
+    return path
+
+
+# -- the 0.1 suite ---------------------------------------------------------
 
 
 def test_a_hard_claim_is_exclusive_and_a_racing_claimant_loses(tmp_path):
@@ -34,10 +54,7 @@ def test_a_hard_claim_is_exclusive_and_a_racing_claimant_loses(tmp_path):
 def test_a_stale_hard_claim_is_reaped_and_taken(tmp_path):
     """A dead scanner must not hold its card forever: dead pid + old mtime = free."""
     a = _manager(tmp_path)
-    path = os.path.join(str(tmp_path), "hci4.scan")
-    with open(path, "w") as f:
-        f.write("99999999 dead-scanner 0\n")
-    _age(path, 3600)
+    _foreign_file(tmp_path, "hci4.scan", pid=99999999, aged=3600)
     claim = a.claim_hard("hci4")
     assert claim is not None
     a.release(claim)
@@ -49,9 +66,7 @@ def test_a_crashed_holders_claim_is_dead_immediately_not_after_the_ttl(tmp_path)
     a still-fresh heartbeat file must not hold its card for the TTL tail.
     """
     b = _manager(tmp_path, "scanner-b")
-    path = os.path.join(str(tmp_path), "hci4.scan")
-    with open(path, "w") as f:
-        f.write("99999999 crashed-scanner 0\n")  # dead pid, fresh mtime
+    _foreign_file(tmp_path, "hci4.scan", pid=99999999)  # dead pid, fresh mtime
     taken = b.claim_hard("hci4")
     assert taken is not None
     b.release(taken)
@@ -124,8 +139,6 @@ def test_a_hard_claim_never_keeps_a_battery_off_the_air(tmp_path):
 
 
 def test_an_unusable_claim_directory_degrades_to_uncoordinated(tmp_path):
-    from bt_claims import ClaimManager
-
     m = ClaimManager(owner="battery", claim_dir="/proc/definitely/not/writable")
     adapter, claim = m.choose(["hci1", "hci2"])
     assert adapter == "hci1"
@@ -142,3 +155,178 @@ def test_claim_files_carry_pid_service_and_since(tmp_path):
         assert int(since) > 0
     finally:
         m.release(claim)
+
+
+# -- 0.2: link slots -------------------------------------------------------
+
+
+def test_link_slots_are_numbered_and_capped(tmp_path):
+    m = _manager(tmp_path)
+    first = m.claim_slot("hci1", 2)
+    second = m.claim_slot("hci1", 2)
+    try:
+        assert first.path.endswith("hci1.link.0")
+        assert second.path.endswith("hci1.link.1")
+        assert m.claim_slot("hci1", 2) is None  # cap reached
+    finally:
+        m.release(first)
+        m.release(second)
+
+
+def test_a_foreign_live_slot_holder_blocks_the_slot(tmp_path):
+    m = _manager(tmp_path)
+    _foreign_file(tmp_path, "hci1.link.0", pid=1)  # pid 1 is alive
+    assert m.claim_slot("hci1", 1) is None
+
+
+def test_a_stale_slot_is_reaped_and_taken(tmp_path):
+    m = _manager(tmp_path)
+    _foreign_file(tmp_path, "hci1.link.0", pid=99999999, aged=3600)
+    claim = m.claim_slot("hci1", 1)
+    assert claim is not None
+    m.release(claim)
+
+
+def test_a_crashed_slot_holder_is_freed_immediately(tmp_path):
+    """Dead pid with a fresh heartbeat: the slot frees instantly, like a hard claim."""
+    m = _manager(tmp_path)
+    _foreign_file(tmp_path, "hci1.link.0", pid=99999999)
+    claim = m.claim_slot("hci1", 1)
+    assert claim is not None
+    m.release(claim)
+
+
+def test_a_wedged_slot_holder_is_freed_after_the_ttl(tmp_path):
+    a = _manager(tmp_path, "svc-a")
+    b = _manager(tmp_path, "svc-b")
+    claim = a.claim_slot("hci1", 1)
+    _age(claim.path, 3600)  # pid alive, heartbeat long overdue
+    taken = b.claim_slot("hci1", 1)
+    assert taken is not None
+    b.release(taken)
+
+
+def test_releasing_a_slot_frees_it_for_another_claimant(tmp_path):
+    a = _manager(tmp_path, "svc-a")
+    b = _manager(tmp_path, "svc-b")
+    claim = a.claim_slot("hci1", 1)
+    assert b.claim_slot("hci1", 1) is None
+    a.release(claim)
+    taken = b.claim_slot("hci1", 1)
+    assert taken is not None
+    b.release(taken)
+
+
+def test_an_unusable_directory_degrades_slots_to_a_phantom_claim(tmp_path):
+    """Capacity accounting must never gate connections it cannot see: an
+    unusable directory yields a truthy no-op claim, not exhaustion."""
+    m = ClaimManager(owner="svc", claim_dir="/proc/definitely/not/writable")
+    claim = m.claim_slot("hci1", 1)
+    assert claim is not None
+    claim.touch()  # no-op, must not raise
+    m.release(claim)  # harmless
+
+
+# -- 0.2: qualifiers, snapshot, ranking, foreign_use, release_all ----------
+
+
+def test_soft_claims_can_be_qualified_per_connection(tmp_path):
+    m = _manager(tmp_path, "svc")
+    one = m.claim_soft("hci1", qualifier="C8478C000001")
+    two = m.claim_soft("hci1", qualifier="C8478C000002")
+    try:
+        assert one.path != two.path
+        assert one.path.endswith(".C8478C000001")
+        snapshot = m.claims()
+        assert snapshot["hci1"]["soft"] == 2
+    finally:
+        m.release(one)
+        m.release(two)
+
+
+def test_the_claims_snapshot_reports_hard_pid_soft_owners_and_links(tmp_path):
+    m = _manager(tmp_path, "svc")
+    hard = m.claim_hard("hci1")
+    m.claim_soft("hci1", qualifier="C8478C000001")
+    m.claim_slot("hci1", 3)
+    try:
+        entry = m.claims()["hci1"]
+        assert entry["hard"] == hard.path
+        assert entry["hard_pid"] == os.getpid()
+        assert entry["soft"] == 1
+        assert entry["soft_owners"] == ["svc.C8478C000001"]
+        assert entry["links"] == 1
+    finally:
+        m.release_all()
+
+
+def test_placement_ranking_counts_held_links_like_soft_claims(tmp_path):
+    other = _manager(tmp_path, "other-service")
+    battery = _manager(tmp_path, "battery")
+    slot = other.claim_slot("hci1", 3)
+    adapter, claim = battery.choose(["hci1", "hci2"])
+    try:
+        assert adapter == "hci2"
+    finally:
+        battery.release(claim)
+        other.release(slot)
+
+
+def test_foreign_use_counts_only_live_claims_from_other_processes(tmp_path):
+    m = _manager(tmp_path, "svc")
+    own = m.claim_soft("hci1")
+    _foreign_file(tmp_path, "hci1.link.0", pid=1)  # live foreign
+    _foreign_file(tmp_path, "hci1.scan", pid=99999999, aged=3600)  # stale foreign
+    _foreign_file(tmp_path, "hci2.use.other", pid=1)  # different adapter
+    try:
+        assert m.foreign_use("hci1") == 1
+        assert m.foreign_use("hci2") == 1
+        assert m.foreign_use("hci3") == 0
+    finally:
+        m.release(own)
+
+
+def test_release_all_releases_everything(tmp_path):
+    m = _manager(tmp_path, "svc")
+    m.claim_hard("hci1")
+    m.claim_soft("hci2", qualifier="C8478C000001")
+    m.claim_slot("hci1", 2)
+    assert len(os.listdir(str(tmp_path))) == 3
+    m.release_all()
+    assert os.listdir(str(tmp_path)) == []
+
+
+# -- 0.2: heartbeat validity checks ----------------------------------------
+
+
+def test_a_claim_whose_validity_check_fails_is_released_on_the_beat(tmp_path):
+    m = _manager(tmp_path)
+    claim = m.claim_soft("hci1")
+    claim.validity = lambda: False
+    m._beat_once()
+    assert os.listdir(str(tmp_path)) == []
+
+
+def test_a_broken_validity_check_never_drops_the_claim(tmp_path):
+    """A claim wrongly held is bounded by process life; a claim wrongly
+    released overcommits the card. Errors keep the claim."""
+    m = _manager(tmp_path)
+    claim = m.claim_soft("hci1")
+
+    def boom():
+        raise RuntimeError("check failed")
+
+    claim.validity = boom
+    m._beat_once()
+    assert os.path.exists(claim.path)
+    m.release(claim)
+
+
+def test_the_beat_touches_claims_that_are_still_valid(tmp_path):
+    m = _manager(tmp_path)
+    claim = m.claim_soft("hci1")
+    _age(claim.path, 20)
+    claim.validity = lambda: True
+    m._beat_once()
+    assert time.time() - os.stat(claim.path).st_mtime < 5
+    m.release(claim)
