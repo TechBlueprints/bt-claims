@@ -1,4 +1,23 @@
-# bt-claims
+# bt-claims — superseded, archived
+
+> **This repository is closed.** The convention and its reference
+> implementation now live in one place:
+> **[bleak-connection-manager](https://github.com/TechBlueprints/bleak-connection-manager)**,
+> as `src/bleak_connection_manager/claims.py`.
+>
+> Nothing is lost by the move. That file is still one stdlib-only module
+> with no imports from the rest of that package, and its docstring is
+> still the complete specification — a service wanting adapter
+> coordination *without* the bleak catcher copies that one file, exactly
+> as it copied this one. Maintaining byte-identical copies in two
+> repositories was manual work that every convention bump had to
+> remember; the final bump here (0.4.0, MAC-keyed adapter identity) was
+> the third.
+>
+> This repository is left at convention 0.4.0 for reference. New work,
+> including any further convention versions, happens in
+> bleak-connection-manager.
+
 
 Informal cross-service Bluetooth adapter coordination through heartbeat claim
 files in `/run/bt-claims`.
